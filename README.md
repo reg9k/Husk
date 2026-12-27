@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.51" src="https://img.shields.io/badge/version-0.0.51-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.52" src="https://img.shields.io/badge/version-0.0.52-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.51`（2026-12-27）。这一版补齐 `/proc/<pid>/exe` 的 guest 语义：本进程的 `self` / `thread-self` / 数字 pid / `task/<tid>` 形式在 `readlink`、`stat`、`open`、`access` 与 `execve` 上都回答 guest 程序而不是宿主 loader，修复 WPS 按 `/proc/<pid>/exe` 找 `cfgs/` 失败退出 255 的问题。0.0.50 的 `dlclose` repatch 失效、0.0.49 的 SIGSYS 收敛、0.0.48 的 IPC 热路径优化和 0.0.47 的路径入口收口继续保留。
+仓库当前版本为 `0.0.52`（2026-12-27）。这一版把 `/proc` 合成文件与 magic link 收进统一视图：`/proc/<pid>/{root,cwd,exe}`、`/proc/<pid>/net/*`、`/proc/sys/fs/inotify/*` 与 `access()`/`stat`/`open`/`readlink`/`realpath`/xattr 给出一致答案，修复 `ls -l /proc/self/root` 的 stderr 报错；此前 0.0.51 的 `/proc/<pid>/exe` 映射与 0.0.50 的 `dlclose` repatch 修复继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 
@@ -352,7 +352,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 22:04 桌面出画（证据 397）。KDE 灰度壳（`verse` 203）继续走自己的 `f029a47b…`——
 两条线本来就各自成代，不是同一个 loader。
 
-当前宿主壳随包 loader 为 `c57a5f2e…`，1,529,344 B，与 Husk 0.0.51 发行包同一份。
+当前宿主壳随包 loader 为 `a8fefcee…`，1,529,344 B，与 Husk 0.0.52 发行包同一份。
 
 ### 上一版（`0.0.40`，2026-12-06）
 

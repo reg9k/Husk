@@ -7,6 +7,49 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.52] - 2026-12-27
+
+这一版把 `/proc` 的合成文件与 magic link 收进一个统一视图。此前
+`open("/proc/uptime")` 能读而 `access()` 报 EACCES，`/proc/<pid>/{root,cwd}` 没有 guest
+入口，`/proc/<pid>/net/*` 和 `/proc/sys/fs/inotify/*` 落回宿主内核；`ls -l /proc/self/root`
+还会因为 xattr 走 rootfs 解析多打一行 `ls: /proc/self/root`。本版把判定集中到
+`runtime/crates/path-shim/src/procview.rs`，所有路径入口共用同一答案。
+
+### 修复
+
+- **统一 `/proc` 判定入口。** 新增 `procview.rs`：合成文件和 magic link 的识别、内容生成
+  与目标解析只在这里判定；`virt_synth`、`openat`、`stat`/`statx`、`access`、`readlinkat`、
+  `realpath`、`chdir`、xattr、`statfs`/`statvfs`、`pathconf` 全部接入。
+- **magic link 全部按 guest 语义回答。** `/proc/self`、`/proc/thread-self`、数字 pid 与
+  `task/<tid>` 的 `{exe,cwd,root}` 统一映射；本进程 `exe` 来自 `EXE_GUEST` 快照，其他
+  guest 进程从 `/proc/<pid>/cmdline` 剥掉 rootfs 前缀，`root` 指向 guest `/`，`cwd` 指向
+  guest 当前目录；非 guest 进程（如 `/proc/1/root`）继续拒绝。
+- **补齐合成项与 `access()` 一致性。** `/proc/<pid>/net/*`、`/proc/<pid>/{status,mounts,mountinfo}`、
+  `/proc/<pid>/net/{dev,route,tcp,udp,tcp6,udp6,unix}`、`/proc/sysvipc/*` 与
+  `/proc/sys/fs/inotify/{max_user_watches,max_user_instances,max_queued_events}` 由
+  `procview` 统一生成；`access()` 对合成文件给出与 `open()` 相同的读写答案。
+- **xattr / statfs / pathconf 不再绕过统一视图。** `target_fd()` 与 `pathonly()` 接入
+  `procview`：跟随式解析落到 guest 目标；合成文件与不跟随的 magic link 直接回答（`lgetxattr`
+  `ENODATA`、`llistxattr` 空表），不再在真实 rootfs 里找不存在的 `proc` 目录。
+
+### 验证
+
+- 主机：`cargo fmt --all --check`、`cargo check -p path-shim --target aarch64-unknown-linux-gnu`
+  通过；loader 构建：
+  - Ubuntu 24.04 `a8fefcee2f58ce17771b1d779c8e5edd5fd4c55629a1f45e4dc6b8b680ce1d26`
+    （1,529,344 B）
+  - Ubuntu 26.04 `da5bb3639693ab41686a9c07b38ad549d6b04f5f4b37eafd599291fc8c89e6c4`
+    （1,529,408 B）
+- 真机 RMX3357（Android 13 / MT6893）：隔离加载新 loader 后，`readlink /proc/self/{root,cwd,exe}`
+  分别为 `/`、`/home/qwer`、guest 程序；`stat -L`、`ls -ld`（root/cwd/status 均无 stderr）、
+  `/proc/self/root/etc/hostname`、`readlink -f`、`cd /proc/self/root` 与 `/proc/self/cwd`、
+  另一 guest pid 的 `{exe,cwd,root,status,net/dev}`、inotify 三项、`access()` 读写判定、
+  `os.listxattr` / `os.statvfs` / `os.pathconf` 全部通过；`/proc/1/root` 的读取与 stat 仍被拒绝。
+
+### 边界
+
+- 仍只覆盖经过 loader 的动态程序；静态 ELF 和 raw syscall 不经过 path-shim（沿用 0.0.51 边界）。
+
 ## [0.0.51] - 2026-12-27
 
 这一版补齐 `/proc/<pid>/exe` 的 guest 语义。此前只有字面量 `/proc/self/exe` 在 `readlinkat`
@@ -2343,4 +2386,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.48]: https://github.com/xishanp/Husk/releases/tag/v0.0.48
 [0.0.49]: https://github.com/xishanp/Husk/releases/tag/v0.0.49
 [0.0.51]: https://github.com/xishanp/Husk/releases/tag/v0.0.51
+[0.0.52]: https://github.com/xishanp/Husk/releases/tag/v0.0.52
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50

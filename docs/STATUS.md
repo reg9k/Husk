@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-27（CST）· 对应 `0.0.51`（本进程 `/proc/<pid>/exe` 统一映射到 guest 程序，修复 WPS 启动找 cfgs 失败）
+最后核验：2026-12-27（CST）· 对应 `0.0.52`（统一 `/proc` 视图：合成文件、magic link 与 xattr/`access`/`stat`/`open` 全部走同一判定）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页

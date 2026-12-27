@@ -10,6 +10,8 @@ mod boot;
 mod execpolicy;
 mod gpuenv;
 mod plan;
+// `/proc` 的统一视图（合成文件 + magic link 的唯一判定入口）。
+mod procview;
 // The loader's own `ld.so.cache` read, redirected at the guest's copy; see the
 // module header for why it cannot be done as an interposed symbol.
 mod rootcache;
@@ -5027,13 +5029,19 @@ unsafe fn vt_load(at: &mut usize, v: u64) {
 /// `/proc/sys` defaults for a namespace of this shape. Reads only; writes are
 /// refused because there is no kernel knob behind them.
 unsafe fn synth_sysctl(p: &[u8]) -> Option<&'static [u8]> {
-    const TABLE: [(&[u8], &[u8]); 6] = [
+    const TABLE: [(&[u8], &[u8]); 9] = [
         (b"/proc/sys/vm/max_map_count", b"65530\n"),
         (b"/proc/sys/kernel/pid_max", b"32768\n"),
         (b"/proc/sys/net/core/somaxconn", b"4096\n"),
         (b"/proc/sys/net/ipv4/ip_local_port_range", b"32768\t60999\n"),
         (b"/proc/sys/vm/overcommit_memory", b"0\n"),
         (b"/proc/sys/kernel/randomize_va_space", b"2\n"),
+        // Android refuses these to apps (EACCES); GIO / Electron / editors read
+        // them to size their inotify watches. Values are the documented defaults
+        // for a namespace of this shape, like the six above.
+        (b"/proc/sys/fs/inotify/max_user_watches", b"65536\n"),
+        (b"/proc/sys/fs/inotify/max_user_instances", b"128\n"),
+        (b"/proc/sys/fs/inotify/max_queued_events", b"16384\n"),
     ];
     let mut i = 0;
     while i < TABLE.len() {
@@ -5395,104 +5403,12 @@ unsafe fn virt_synth(p: &[u8]) -> Option<usize> {
             }
         }
     }
-    if p.len() > 7 && &p[..6] == b"/proc/" && p.ends_with(b"/status") {
-        if synth_proc_status(p, &mut at) {
+    // `/proc` 的合成文件只在 procview 一处判定（见 procview.rs）。
+    if procview::is_proc(p) {
+        if procview::synth(p, &mut at) {
             return Some(at);
         }
-        at = 0;
-    }
-    if p == b"/proc/version" {
-        vt_put(&mut at, b"Linux version ");
-        if !synth_kernel_release(&mut at) {
-            return None;
-        }
-        vt_put(&mut at, b" (Android)\n");
-        return Some(at);
-    }
-    if p == b"/proc/sys/kernel/osrelease" {
-        if !synth_kernel_release(&mut at) {
-            return None;
-        }
-        vt_put(&mut at, b"\n");
-        return Some(at);
-    }
-    if p == b"/proc/uptime" {
-        let s = sysinfo_read()?;
-        vt_num(&mut at, s.uptime);
-        vt_put(&mut at, b".00 0.00\n");
-        return Some(at);
-    }
-    if p == b"/proc/loadavg" {
-        let s = sysinfo_read()?;
-        vt_load(&mut at, s.loads[0]);
-        vt_put(&mut at, b" ");
-        vt_load(&mut at, s.loads[1]);
-        vt_put(&mut at, b" ");
-        vt_load(&mut at, s.loads[2]);
-        vt_put(&mut at, b" 1/");
-        vt_num(&mut at, s.procs as u64);
-        vt_put(&mut at, b" 0\n");
-        return Some(at);
-    }
-    if p == b"/proc/stat" {
-        if !synth_proc_stat(&mut at) {
-            return None;
-        }
-        return Some(at);
-    }
-    if p == b"/proc/filesystems" {
-        // What this kernel will actually mount through us; the pseudo list is
-        // the one the namespace presents, the disk ones are read from statfs.
-        vt_put(
-            &mut at,
-            b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\nnodev\tcgroup\n\
-nodev\tcgroup2\nnodev\tmqueue\nnodev\tdebugfs\nnodev\ttracefs\nnodev\tconfigfs\n\
-nodev\tbpf\nnodev\tfusectl\nnodev\tramfs\n\text4\n\tf2fs\n",
-        );
-        return Some(at);
-    }
-    if p == b"/proc/locks" {
-        // No lock table is visible from this domain; an empty table is the
-        // truthful answer, and it is the shape programs parse.
-        return Some(0);
-    }
-    if p == b"/proc/net/dev" {
-        if !synth_net_dev(&mut at) {
-            return None;
-        }
-        return Some(at);
-    }
-    if p == b"/proc/net/route" {
-        if !synth_net_route(&mut at) {
-            return None;
-        }
-        return Some(at);
-    }
-    if p == b"/proc/net/tcp"
-        || p == b"/proc/net/udp"
-        || p == b"/proc/net/tcp6"
-        || p == b"/proc/net/udp6"
-    {
-        vt_put(
-            &mut at,
-            b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
-        );
-        return Some(at);
-    }
-    if p == b"/proc/net/unix" {
-        vt_put(
-            &mut at,
-            b"Num       RefCount Protocol Flags    Type St Inode Path\n",
-        );
-        return Some(at);
-    }
-    if p == b"/proc/sysvipc/shm" || p == b"/proc/sysvipc/sem" || p == b"/proc/sysvipc/msg" {
-        synth_sysvipc(p, &mut at);
-        return Some(at);
-    }
-    if let Some(v) = synth_sysctl(p) {
-        vt_put(&mut at, v);
-        return Some(at);
+        return None;
     }
     None
 }
@@ -5760,19 +5676,14 @@ unsafe fn virt_open(p: &[u8], flags: CInt) -> Option<CInt> {
     if !virt_lock() {
         return Some(set_errno(11)); // EAGAIN: re-entered from this thread
     }
-    let n = if p == b"/proc/mounts" || p == b"/proc/self/mounts" {
-        virt_mount_text(false)
-    } else if p == b"/proc/mountinfo" || p == b"/proc/self/mountinfo" {
-        virt_mount_text(true)
-    } else {
-        // Asked *before* any access check: a path that is not ours has to fall
-        // through to the normal resolution, writable or not.
-        match virt_synth(p) {
-            Some(n) => n,
-            None => {
-                virt_unlock();
-                return None;
-            }
+    // Asked *before* any access check: a path that is not ours has to fall
+    // through to the normal resolution, writable or not. `/proc/mounts` and
+    // `/proc/mountinfo` are part of the unified proc view (procview::Kind).
+    let n = match virt_synth(p) {
+        Some(n) => n,
+        None => {
+            virt_unlock();
+            return None;
         }
     };
     if flags & O_ACCMODE_BITS != 0 {
@@ -6360,12 +6271,26 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
             if n < PATH_MAX && flags & O_WRITEISH != 0 && path_is_ro(path) {
                 return set_errno(30);
             }
-            // 跟随式 open("/proc/<pid>/exe") 必须打开 guest 程序文件，不是 loader；
-            // O_NOFOLLOW 打开链接本身时仍交给内核。
-            if flags & O_NOFOLLOW == 0 && n < PATH_MAX && is_own_exe_link(&gp[..n]) {
-                if let Some(m) = own_exe_redirect(&mut gp) {
-                    gp[m] = 0;
-                    return openat_inner(AT_FDCWD, gp.as_ptr() as *const CChar, flags, mode);
+            // 统一 proc 视图：`/proc/<who>/{root,cwd,exe}[/...]` 先换成 guest 目标。
+            // 打开链接本身（O_NOFOLLOW / O_PATH）在确认是 guest 进程后交给内核，
+            // 保持 S_IFLNK 语义；宿主进程的 proc 链接仍按原规则拒绝。
+            let mut sysbuf = [0u8; PATH_MAX];
+            if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+                if let Some(hit) = procview::parse_magic(&gp[..n]) {
+                    if flags & O_NOFOLLOW == 0 || hit.tail != n {
+                        if let Some(m) = proc_magic_target(&gp[..n], &mut sysbuf) {
+                            gp[..m].copy_from_slice(&sysbuf[..m]);
+                            n = m;
+                        }
+                    } else if hit.self_proc || proc_pid_is_guest(hit.pid) {
+                        return ret_or_errno(syscall4(
+                            SYS_OPENAT,
+                            AT_FDCWD as usize,
+                            gp.as_ptr() as usize,
+                            flags as usize,
+                            mode as usize,
+                        ));
+                    }
                 }
             }
             // DRM 假节点：先于 passthrough 判断，否则 /dev/* 会直接落到宿主上 ENOENT
@@ -6375,7 +6300,6 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
             if let Some(fd) = virt_open(&gp[..n], flags) {
                 return fd;
             }
-            let mut sysbuf = [0u8; PATH_MAX];
             if let Some(sn) = iio_sys_host(&gp[..n], &mut sysbuf) {
                 return ret_or_errno(syscall4(
                     SYS_OPENAT,
@@ -6856,6 +6780,26 @@ unsafe fn stat_like_inner(path: *const CChar, st: *mut u8, flags: CInt) -> CInt 
             }
         }
         let mut sysbuf = [0u8; PATH_MAX];
+        // 统一 proc 视图：跟随式 stat 落到 guest 目标；lstat 链接本身时，
+        // 确认是 guest 进程后交给内核，保持 S_IFLNK。
+        if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+            if let Some(hit) = procview::parse_magic(&gp[..n]) {
+                if flags & AT_SYMLINK_NOFOLLOW == 0 || hit.tail != n {
+                    if let Some(m) = proc_magic_target(&gp[..n], &mut sysbuf) {
+                        gp[..m].copy_from_slice(&sysbuf[..m]);
+                        n = m;
+                    }
+                } else if hit.self_proc || proc_pid_is_guest(hit.pid) {
+                    return ret_or_errno(syscall4(
+                        SYS_NEWFSTATAT,
+                        AT_FDCWD as usize,
+                        gp.as_ptr() as usize,
+                        st as usize,
+                        AT_SYMLINK_NOFOLLOW as usize,
+                    ));
+                }
+            }
+        }
         if let Some(sn) = iio_sys_host(&gp[..n], &mut sysbuf) {
             return ret_or_errno(syscall4(
                 SYS_NEWFSTATAT,
@@ -7242,13 +7186,20 @@ unsafe fn access_inner(path: *const CChar, mode: CInt) -> CInt {
         if let Some(_vn) = video_index(&gp[..n]) {
             return 0;
         }
-        if n < PATH_MAX && is_own_exe_link(&gp[..n]) {
-            if let Some(m) = own_exe_redirect(&mut gp) {
-                gp[m] = 0;
-                return access_inner(gp.as_ptr() as *const CChar, mode);
+        let mut sysbuf = [0u8; PATH_MAX];
+        // 统一 proc 视图：合成文件对 access 与 open 给同一个答案（以前
+        // open("/proc/uptime") 能读而 access 报 EACCES）；magic link 跟目标走。
+        if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+            if procview::kind_of(&gp[..n]).is_some() {
+                return if mode & !4 == 0 { 0 } else { set_errno(13) };
+            }
+            if let Some(m) = proc_magic_target(&gp[..n], &mut sysbuf) {
+                if m < PATH_MAX {
+                    sysbuf[m] = 0;
+                    return access_inner(sysbuf.as_ptr() as *const CChar, mode);
+                }
             }
         }
-        let mut sysbuf = [0u8; PATH_MAX];
         if let Some(sn) = iio_sys_host(&gp[..n], &mut sysbuf) {
             let mut st = [0u8; 128];
             let r = syscall4(
@@ -7483,10 +7434,38 @@ unsafe fn target_fd(dirfd: CInt, path: *const CChar, follow: bool) -> Result<CIn
 
     let rfd = rootfd();
     let mut gp = [0u8; PATH_MAX];
-    let n = match abs_guest(path, &mut gp) {
+    let mut n = match abs_guest(path, &mut gp) {
         Some(n) => n,
         None => return Err(36),
     };
+    // 统一 proc 视图：xattr / statfs / pathconf / metadata 的最终对象也必须
+    // 走同一份映射。否则 `/proc/self/root` 会被 rootfs 解析到不存在的
+    // `proc` 目录，`ls -l` 这类还会再查 xattr 的工具就会多打一行报错。
+    if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+        if procview::kind_of(&gp[..n]).is_some() {
+            if let Some(fd) = virt_open(&gp[..n], 0) {
+                if fd < 0 {
+                    return Err(*__errno_location());
+                }
+                return Ok(fd);
+            }
+            return Err(2);
+        }
+        if let Some(hit) = procview::parse_magic(&gp[..n]) {
+            if follow || hit.tail != n {
+                let mut pt = [0u8; PATH_MAX];
+                if let Some(m) = proc_magic_target(&gp[..n], &mut pt) {
+                    gp[..m].copy_from_slice(&pt[..m]);
+                    n = m;
+                } else {
+                    return Err(2);
+                }
+            } else {
+                // 合成 magic link 本身没有可 pin 的宿主 inode。
+                return Err(1);
+            }
+        }
+    }
     if passthrough(&gp[..n]) {
         return rc::openat(AT_FDCWD, &gp[..n], flags, 0);
     }
@@ -10454,142 +10433,237 @@ pub unsafe extern "C" fn utime(path: *const CChar, ub: *const i64) -> CInt {
     utimens_target(AT_FDCWD, path, t as *const u8, true, 0)
 }
 
-/// `/proc/self/fd/N`, `/proc/self/cwd` and `/proc/<pid>/exe` are answered by the
-/// host kernel, so their targets name *host* paths: a guest that readlinks an
-/// open descriptor sees `/data/user/0/<pkg>/files/linux/distributions/…/rootfs/root`
-/// instead of `/root`, and `readlink("/proc/self/fd/1024")` even names the
-/// runtime's private root descriptor. Anything that lands inside the rootfs is
-/// rewritten to its guest spelling (the result is always shorter, so it cannot
-/// overflow the caller's buffer); targets outside it -- `socket:[…]`, `/dev/null`,
-/// a genuine host path -- are returned untouched.
-/// `/proc/self/{cwd,root}` are the two procfs magic links that point into the
-/// *host* namespace, so `passthrough()` refuses to hand them to the kernel when
-/// resolving a path. Reading the link itself is a different question: a program
-/// that readlinks its own cwd only wants a string back, and ENOENT there breaks
-/// every `realpath()`-style relative resolution and every "where am I" test.
-/// So answer the target in the guest view instead: cwd -> the guest cwd,
-/// root -> "/". Anything that is not this process (or `self`/`thread-self`) is
-/// left to the normal path, which keeps refusing it.
-unsafe fn proc_magic_link(path: &[u8]) -> Option<u8> {
-    const PFX: &[u8] = b"/proc/";
-    if path.len() < PFX.len() + 4 || &path[..PFX.len()] != PFX {
+// -------------------------------------------- unified /proc magic links ---
+//
+// `/proc/<who>/{root,cwd,exe}` name a live object, not text. The kernel answers
+// them in the *host* namespace: `root`/`cwd` point outside the guest (which is
+// why `passthrough()` refuses them) and `exe` is the loader for every guest
+// process. The unified proc view (`procview.rs`) parses the path; the helpers
+// below give each link its guest answer for guest processes:
+//   root -> "/"                  (every guest shares the one rootfs)
+//   cwd  -> the process's guest cwd
+//   exe  -> the guest program (self: EXE_GUEST; another pid: the loader cmdline)
+// A pid that is not one of ours keeps the old answer (refused / kernel's).
+//
+// `/proc/self/fd/N` is a different case: the kernel's answer is a descriptor
+// path (`/data/.../rootfs/root` or `socket:[…]`), and `readlink_guestify()`
+// rewrites the rootfs prefix back to the guest spelling.
+
+/// 是否本容器里的 guest 进程（self 直接为真；别的 pid 看 /proc/<pid>/environ）。
+/// 同 uid 的 `/proc/<pid>/environ` 可读（见 `environ_identity`），每个 guest
+/// 进程都带着 `NR_ROOTFS`；宿主进程没有这个变量，因此不会被当成 guest。
+unsafe fn proc_pid_is_guest(pid: u32) -> bool {
+    if pid == syscall4(SYS_GETPID, 0, 0, 0, 0) as u32 {
+        return true;
+    }
+    matches!(environ_identity(pid as CInt), Some((true, _, _)))
+}
+
+/// 宿主真实路径 → guest 绝对路径，只在真的位于 rootfs 内时成立。
+unsafe fn guest_from_real_path(real: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let root = guest_root();
+    if root.len() <= 1 || real.len() < root.len() || &real[..root.len()] != root {
         return None;
     }
-    let rest = &path[PFX.len()..];
-    let slash = match rest.iter().position(|&c| c == b'/') {
-        Some(i) => i,
-        None => return None,
-    };
-    let who = &rest[..slash];
-    let kind = match &rest[slash + 1..] {
-        b"cwd" => b'c',
-        b"root" => b'r',
-        _ => return None,
-    };
-    let mine = match who {
-        b"self" | b"thread-self" => true,
-        _ => {
-            if who.is_empty() {
-                return None;
+    if real.len() == root.len() {
+        out[0] = b'/';
+        return Some(1);
+    }
+    if real[root.len()] != b'/' {
+        return None;
+    }
+    let g = &real[root.len()..];
+    if g.len() >= PATH_MAX {
+        return None;
+    }
+    out[..g.len()].copy_from_slice(g);
+    Some(g.len())
+}
+
+/// `/proc/<who>/cwd` 的 guest 目标：内核 readlink 的结果剥掉 rootfs 前缀。
+unsafe fn proc_cwd_target(self_proc: bool, pid: u32, out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let mut path = [0u8; 48];
+    let mut n;
+    if self_proc {
+        const SELF: &[u8] = b"/proc/self/cwd";
+        path[..SELF.len()].copy_from_slice(SELF);
+        n = SELF.len();
+    } else {
+        const HEAD: &[u8] = b"/proc/";
+        const TAIL: &[u8] = b"/cwd";
+        path[..HEAD.len()].copy_from_slice(HEAD);
+        n = HEAD.len();
+        let mut d = [0u8; 10];
+        let mut k = 0usize;
+        let mut v = pid;
+        loop {
+            d[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            k += 1;
+            if v == 0 || k == d.len() {
+                break;
             }
-            let mut v = 0u64;
-            for &c in who {
-                if !c.is_ascii_digit() {
-                    return None;
-                }
-                v = v * 10 + (c - b'0') as u64;
-                if v > 1 << 22 {
-                    return None;
+        }
+        while k > 0 {
+            k -= 1;
+            path[n] = d[k];
+            n += 1;
+        }
+        path[n..n + TAIL.len()].copy_from_slice(TAIL);
+        n += TAIL.len();
+    }
+    path[n] = 0;
+    let mut raw = [0u8; PATH_MAX];
+    let r = syscall4(
+        SYS_READLINKAT,
+        AT_FDCWD as usize,
+        path.as_ptr() as usize,
+        raw.as_mut_ptr() as usize,
+        PATH_MAX - 1,
+    );
+    if r <= 0 {
+        return None;
+    }
+    let real = &raw[..r as usize];
+    if let Some(n) = guest_from_real_path(real, out) {
+        return Some(n);
+    }
+    // cwd 在 rootfs 外（共享存储）：原样返回，guest 侧仍然可达。
+    if real.first() == Some(&b'/') && real.len() < PATH_MAX {
+        out[..real.len()].copy_from_slice(real);
+        return Some(real.len());
+    }
+    None
+}
+
+/// 另一个进程的 guest 程序路径。loader 的 cmdline 把真实程序放在第一个
+/// 非选项参数里（`<rootfs>/usr/bin/foo`），剥掉 rootfs 前缀就是 guest 路径。
+static OTHER_CMD_BUSY: AtomicBool = AtomicBool::new(false);
+static OTHER_CMD_OWNER: AtomicI32 = AtomicI32::new(0);
+static mut OTHER_CMDLINE: [u8; 16384] = [0; 16384];
+
+unsafe fn proc_pid_exe_target(pid: u32, out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let tid = syscall4(SYS_GETTID, 0, 0, 0, 0) as i32;
+    // 和 virt_lock 同一套：同线程重入直接失败，别的线程自旋等一小会儿。
+    if OTHER_CMD_BUSY.load(Ordering::Acquire) && OTHER_CMD_OWNER.load(Ordering::Acquire) == tid {
+        return None;
+    }
+    while OTHER_CMD_BUSY
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if OTHER_CMD_OWNER.load(Ordering::Acquire) == tid {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    OTHER_CMD_OWNER.store(tid, Ordering::Release);
+    let mut path = [0u8; 48];
+    const HEAD: &[u8] = b"/proc/";
+    const TAIL: &[u8] = b"/cmdline";
+    path[..HEAD.len()].copy_from_slice(HEAD);
+    let mut n = HEAD.len();
+    let mut d = [0u8; 10];
+    let mut k = 0usize;
+    let mut v = pid;
+    loop {
+        d[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        k += 1;
+        if v == 0 || k == d.len() {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        path[n] = d[k];
+        n += 1;
+    }
+    path[n..n + TAIL.len()].copy_from_slice(TAIL);
+    n += TAIL.len();
+    path[n] = 0;
+    let buf = &mut *core::ptr::addr_of_mut!(OTHER_CMDLINE);
+    let mut prog = [0u8; 512];
+    let mut plen = 0usize;
+    let f = syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0);
+    if f >= 0 {
+        let r = syscall4(
+            SYS_READ,
+            f as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            0,
+        );
+        syscall4(SYS_CLOSE, f as usize, 0, 0, 0);
+        if r > 0 {
+            let rn = r as usize;
+            if let Some((s, l)) = cmdline_prog(&buf[..rn], rn) {
+                if l > 0 && l <= prog.len() {
+                    prog[..l].copy_from_slice(&buf[s..s + l]);
+                    plen = l;
                 }
             }
-            v == syscall4(SYS_GETPID, 0, 0, 0, 0) as u64
+        }
+    }
+    OTHER_CMD_OWNER.store(0, Ordering::Release);
+    OTHER_CMD_BUSY.store(false, Ordering::Release);
+    if plen == 0 {
+        return None;
+    }
+    guest_from_real_path(&prog[..plen], out)
+}
+
+/// 统一 `/proc/<who>/{root,cwd,exe}[/子路径]` 的 guest 目标。
+/// None：不是 magic link，或目标不是本容器的 guest 进程（沿原有拒绝路径）。
+unsafe fn proc_magic_target(p: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let hit = procview::parse_magic(p)?;
+    if !hit.self_proc && !proc_pid_is_guest(hit.pid) {
+        return None;
+    }
+    let tail = &p[hit.tail..];
+    let mut base = [0u8; PATH_MAX];
+    let bn = match hit.kind {
+        procview::Magic::Root => {
+            base[0] = b'/';
+            1usize
+        }
+        procview::Magic::Cwd => proc_cwd_target(hit.self_proc, hit.pid, &mut base)?,
+        procview::Magic::Exe => {
+            if hit.self_proc {
+                exe_snapshot(&mut base)?
+            } else {
+                proc_pid_exe_target(hit.pid, &mut base)?
+            }
         }
     };
-    if mine {
-        Some(kind)
-    } else {
-        None
+    if bn == 1 && base[0] == b'/' {
+        if tail.is_empty() {
+            out[0] = b'/';
+            return Some(1);
+        }
+        if tail.len() < PATH_MAX {
+            out[..tail.len()].copy_from_slice(tail);
+            return Some(tail.len());
+        }
+        return None;
     }
+    if bn + tail.len() >= PATH_MAX {
+        return None;
+    }
+    out[..bn].copy_from_slice(&base[..bn]);
+    out[bn..bn + tail.len()].copy_from_slice(tail);
+    Some(bn + tail.len())
 }
 
 /// 是否为本进程自己的 procfs exe magic link：
 /// `/proc/self/exe`、`/proc/thread-self/exe`、`/proc/<本进程 pid>/exe`，
-/// 以及带 `task/<tid>` 的等价形式（`self`/`thread-self`/本线程 tid）。
-/// 只认末尾恰好是 `exe` 的写法，避免把 `/proc/self/exe/foo` 当成链接本身。
+/// 以及带 `task/<tid>` 的等价形式。只认末尾恰好是 `exe` 的写法，避免把
+/// `/proc/self/exe/foo` 当成链接本身。
 unsafe fn is_own_exe_link(path: &[u8]) -> bool {
-    const PFX: &[u8] = b"/proc/";
-    if path.len() < PFX.len() || &path[..PFX.len()] != PFX {
-        return false;
+    match procview::parse_magic(path) {
+        Some(h) => h.kind == procview::Magic::Exe && h.self_proc && h.tail == path.len(),
+        None => false,
     }
-    let mut parts = path[PFX.len()..].split(|&c| c == b'/');
-    let who = match parts.next() {
-        Some(w) if !w.is_empty() => w,
-        _ => return false,
-    };
-    if !proc_who_is_self(who) {
-        return false;
-    }
-    let mut seg = match parts.next() {
-        Some(v) => v,
-        None => return false,
-    };
-    if seg == b"task" {
-        let tid = match parts.next() {
-            Some(v) if !v.is_empty() => v,
-            _ => return false,
-        };
-        if !proc_tid_is_self(tid) {
-            return false;
-        }
-        seg = match parts.next() {
-            Some(v) => v,
-            None => return false,
-        };
-    }
-    seg == b"exe" && parts.next().is_none()
-}
-
-/// `/proc/<who>` 里的 `who` 是否指本进程（`self` / `thread-self` / getpid()）。
-unsafe fn proc_who_is_self(who: &[u8]) -> bool {
-    if who == b"self" || who == b"thread-self" {
-        return true;
-    }
-    if who.is_empty() {
-        return false;
-    }
-    let mut v = 0u64;
-    for &c in who {
-        if !c.is_ascii_digit() {
-            return false;
-        }
-        v = v * 10 + (c - b'0') as u64;
-        if v > 1 << 22 {
-            return false;
-        }
-    }
-    v == syscall4(SYS_GETPID, 0, 0, 0, 0) as u64
-}
-
-/// `/proc/<pid>/task/<tid>` 里的 `tid` 是否指本线程（`self` / `thread-self` /
-/// gettid()）。
-unsafe fn proc_tid_is_self(tid: &[u8]) -> bool {
-    if tid == b"self" || tid == b"thread-self" {
-        return true;
-    }
-    if tid.is_empty() {
-        return false;
-    }
-    let mut v = 0u64;
-    for &c in tid {
-        if !c.is_ascii_digit() {
-            return false;
-        }
-        v = v * 10 + (c - b'0') as u64;
-        if v > 1 << 22 {
-            return false;
-        }
-    }
-    v == syscall4(SYS_GETTID, 0, 0, 0, 0) as u64
 }
 
 /// seqlock 读取 `EXE_GUEST`。读侧只在偶数序号时读、读完核一次序号，最多重试
@@ -10677,46 +10751,26 @@ pub unsafe extern "C" fn readlinkat(
         *__errno_location() = 14;
         return -1;
     }
-    // `/proc/self/exe` 以及 `self` / `thread-self` / 本进程 pid（含 task 形式）
-    // 的 `/proc/<pid>/exe` 都必须回答 guest 程序，而不是宿主 loader。
-    // Qt（WPS）按 `getpid()` 拼出 `/proc/<pid>/exe` 去 readlink，只认字面量
-    // `/proc/self/exe` 的旧短路会漏掉它，WPS 随即按 loader 目录找 cfgs 失败。
-    if is_own_exe_link(bytes(path)) {
-        let mut snap = [0u8; PATH_MAX];
-        if let Some(n) = exe_snapshot(&mut snap) {
-            let l = core::cmp::min(n, len);
-            core::ptr::copy_nonoverlapping(snap.as_ptr(), out as *mut u8, l);
-            return l as Ssize;
-        }
-    }
-    // `/proc/self/{cwd,root}`: answered here, never handed to the kernel as a
-    // path (see proc_magic_link).
+    // 统一 proc 视图：`/proc/<who>/{exe,cwd,root}`（含 self / thread-self /
+    // 数字 pid / task 形式）的 readlink 都按 guest 语义回答，不再把宿主
+    // loader 路径或 rootfs 真实路径漏出去。判据见 procview::parse_magic。
     {
         let pb = bytes(path);
-        if let Some(kind) = proc_magic_link(pb) {
-            if len == 0 {
-                *__errno_location() = 22; // EINVAL, as readlink(2) says
-                return -1;
+        if procview::is_proc(pb) {
+            if let Some(hit) = procview::parse_magic(pb) {
+                if hit.tail == pb.len() {
+                    let mut t = [0u8; PATH_MAX];
+                    if let Some(tn) = proc_magic_target(pb, &mut t) {
+                        if len == 0 {
+                            *__errno_location() = 22; // EINVAL, as readlink(2) says
+                            return -1;
+                        }
+                        let l = tn.min(len);
+                        core::ptr::copy_nonoverlapping(t.as_ptr(), out as *mut u8, l);
+                        return l as Ssize;
+                    }
+                }
             }
-            if kind == b'r' {
-                *(out as *mut u8) = b'/';
-                return 1;
-            }
-            let mut real = [0u8; PATH_MAX];
-            let n = syscall4(
-                SYS_READLINKAT,
-                AT_FDCWD as usize,
-                b"/proc/self/cwd\0".as_ptr() as usize,
-                real.as_mut_ptr() as usize,
-                PATH_MAX - 1,
-            );
-            let g = readlink_guestify(real.as_mut_ptr() as *mut CChar, n);
-            if g <= 0 {
-                return g;
-            }
-            let gl = (g as usize).min(len);
-            core::ptr::copy_nonoverlapping(real.as_ptr(), out as *mut u8, gl);
-            return gl as Ssize;
         }
     }
     let absolute = *path == b'/' as CChar;
@@ -11106,10 +11160,18 @@ pub unsafe extern "C" fn chdir(path: *const CChar) -> CInt {
         return ret_or_errno(syscall4(SYS_CHDIR, gp.as_ptr() as usize, 0, 0, 0));
     }
     let mut gp = [0u8; PATH_MAX];
-    let n = match abs_guest(path, &mut gp) {
+    let mut n = match abs_guest(path, &mut gp) {
         Some(n) => n,
         None => return set_errno(36),
     };
+    // 统一 proc 视图：`cd /proc/self/cwd/...` 之类先换成 guest 目标。
+    if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+        let mut pt = [0u8; PATH_MAX];
+        if let Some(m) = proc_magic_target(&gp[..n], &mut pt) {
+            gp[..m].copy_from_slice(&pt[..m]);
+            n = m;
+        }
+    }
     if verbose_on() {
         dbg(&[b"chdir guest=", &gp[..n], b"\n"]);
     }
@@ -11274,13 +11336,35 @@ unsafe fn statx_inner(
                     n = m;
                 }
             }
-            if flags & AT_SYMLINK_NOFOLLOW == 0 && n < PATH_MAX && is_own_exe_link(&gp[..n]) {
-                if let Some(m) = own_exe_redirect(&mut gp) {
-                    gp[m] = 0;
-                    return statx_inner(AT_FDCWD, gp.as_ptr() as *const CChar, flags, mask, buf);
+            let mut sbuf = [0u8; PATH_MAX];
+            // 统一 proc 视图（同 stat_like_inner）：跟随式换成 guest 目标；
+            // 链接本身（NOFOLLOW）在确认是 guest 进程后交给内核。
+            if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+                if let Some(hit) = procview::parse_magic(&gp[..n]) {
+                    if flags & AT_SYMLINK_NOFOLLOW == 0 || hit.tail != n {
+                        if let Some(m) = proc_magic_target(&gp[..n], &mut sbuf) {
+                            gp[..m].copy_from_slice(&sbuf[..m]);
+                            gp[m] = 0;
+                            return statx_inner(
+                                AT_FDCWD,
+                                gp.as_ptr() as *const CChar,
+                                flags,
+                                mask,
+                                buf,
+                            );
+                        }
+                    } else if hit.self_proc || proc_pid_is_guest(hit.pid) {
+                        return ret_or_errno(syscall5(
+                            SYS_STATX,
+                            AT_FDCWD as usize,
+                            gp.as_ptr() as usize,
+                            flags as usize,
+                            mask as usize,
+                            buf as usize,
+                        ));
+                    }
                 }
             }
-            let mut sbuf = [0u8; PATH_MAX];
             if let Some(sn) = iio_sys_host(&gp[..n], &mut sbuf) {
                 return ret_or_errno(syscall5(
                     SYS_STATX,
@@ -11773,7 +11857,7 @@ unsafe fn proc_fd_path(fd: CInt, name: &[u8], out: &mut [u8; PATH_MAX]) -> Optio
 }
 
 /// Run a path-only syscall against the resolved parent fd + final name.
-unsafe fn pathonly<F>(path: *const CChar, follow: bool, f: F) -> Ssize
+unsafe fn pathonly<F>(path: *const CChar, follow: bool, proc_special: Ssize, f: F) -> Ssize
 where
     F: FnOnce(*const CChar) -> Ssize,
 {
@@ -11782,13 +11866,34 @@ where
         return -1;
     }
     let mut gp = [0u8; PATH_MAX];
-    let n = match abs_guest(path, &mut gp) {
+    let mut n = match abs_guest(path, &mut gp) {
         Some(n) => n,
         None => {
             *__errno_location() = 36;
             return -1;
         }
     };
+    // 统一 proc 视图：合成文件与 magic link 链接本身没有宿主 xattr；跟随式
+    // 解析则先把 `/proc/<who>/{root,cwd,exe}` 换成 guest 目标。否则会在
+    // 没有 `proc` 目录的 rootfs 上解析失败，导致 `ls -l` 多打一行 stderr。
+    if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+        if procview::kind_of(&gp[..n]).is_some() {
+            return proc_special;
+        }
+        if let Some(hit) = procview::parse_magic(&gp[..n]) {
+            if follow || hit.tail != n {
+                let mut pt = [0u8; PATH_MAX];
+                if let Some(m) = proc_magic_target(&gp[..n], &mut pt) {
+                    gp[..m].copy_from_slice(&pt[..m]);
+                    n = m;
+                } else {
+                    return -2;
+                }
+            } else {
+                return proc_special;
+            }
+        }
+    }
     let rfd = rootfd();
     let mut raw = [0u8; PATH_MAX];
     if !passthrough(&gp[..n]) {
@@ -11864,7 +11969,7 @@ pub unsafe extern "C" fn lgetxattr(
     value: *mut u8,
     size: CSizet,
 ) -> Ssize {
-    ssize_or_errno(pathonly(path, false, |p| {
+    ssize_or_errno(pathonly(path, false, -61, |p| {
         syscall5(
             SYS_LGETXATTR,
             p as usize,
@@ -11929,7 +12034,7 @@ pub unsafe extern "C" fn lsetxattr(
     if ro_refuse(path) {
         return -1;
     }
-    ret_or_errno(pathonly(path, false, |p| {
+    ret_or_errno(pathonly(path, false, -30, |p| {
         syscall5(
             SYS_LSETXATTR,
             p as usize,
@@ -11950,7 +12055,7 @@ pub unsafe extern "C" fn listxattr(path: *const CChar, list: *mut CChar, size: C
 
 #[no_mangle]
 pub unsafe extern "C" fn llistxattr(path: *const CChar, list: *mut CChar, size: CSizet) -> Ssize {
-    ssize_or_errno(pathonly(path, false, |p| {
+    ssize_or_errno(pathonly(path, false, 0, |p| {
         syscall4(SYS_LLISTXATTR, p as usize, list as usize, size, 0)
     }))
 }
@@ -11970,7 +12075,7 @@ pub unsafe extern "C" fn lremovexattr(path: *const CChar, name: *const CChar) ->
     if ro_refuse(path) {
         return -1;
     }
-    ret_or_errno(pathonly(path, false, |p| {
+    ret_or_errno(pathonly(path, false, -61, |p| {
         syscall4(SYS_LREMOVEXATTR, p as usize, name as usize, 0, 0)
     }))
 }
@@ -14332,17 +14437,17 @@ unsafe fn realpath_impl(path: *const CChar, out: *mut CChar, out_size: usize) ->
             None => return set_errno_ptr(36, core::ptr::null_mut()),
         }
     }
-    // `/proc/<pid>/exe` 是 procfs magic link：它指向宿主 loader，不是 guest 程序。
-    // Qt 的 canonicalFilePath()/realpath() 会把它当普通路径原样返回（pseudo_path
-    // 走 passthrough 分支），WPS 随后按 `/proc/<pid>` 找 `cfgs`/`platforms` 失败。
-    // 这里先换成 guest 程序路径，再走下面的正常规范化。
-    if n < PATH_MAX && is_own_exe_link(&gp[..n]) {
-        if let Some(m) = own_exe_redirect(&mut gp) {
+    // 统一 proc 视图：`/proc/<who>/{root,cwd,exe}` 是 procfs magic link，指向
+    // 宿主 loader 或 rootfs 路径；先换成 guest 目标再规范化（Qt 的
+    // canonicalFilePath() 会原样返回它们，WPS 随后按 loader 目录找 cfgs 失败）。
+    let mut guest = [0u8; PATH_MAX];
+    if n < PATH_MAX && procview::is_proc(&gp[..n]) {
+        if let Some(m) = proc_magic_target(&gp[..n], &mut guest) {
+            gp[..m].copy_from_slice(&guest[..m]);
             n = m;
         }
     }
     let rfd = rootfd();
-    let mut guest = [0u8; PATH_MAX];
     let gl: usize;
     if rfd < 0 || (pseudo_path(&gp[..n]) && passthrough(&gp[..n])) {
         guest[..n].copy_from_slice(&gp[..n]);

@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-27（0.0.51 之后）
+> 最后更新：2026-12-27（0.0.52 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -10,7 +10,7 @@
 
 | 层 | 是什么 | 位置 |
 |---|---|---|
-| **加载器 / 运行时**（本仓库） | `libld.so`：GOT 槽位 + syscall 入口拦截、路径翻译、exec 策略、GPU 环境注入 | `runtime/crates/path-shim/`（`lib.rs` 23,004 行、`boot.rs`、`execpolicy.rs` 966 行、`gpuenv.rs`、`plan.rs`、`rootcache.rs`），出厂物 `dist/husk-arm64.tar.gz` |
+| **加载器 / 运行时**（本仓库） | `libld.so`：GOT 槽位 + syscall 入口拦截、路径翻译、exec 策略、GPU 环境注入 | `runtime/crates/path-shim/`（`lib.rs`、`procview.rs`、`boot.rs`、`execpolicy.rs`、`gpuenv.rs`、`plan.rs`、`rootcache.rs`），出厂物 `dist/husk-arm64.tar.gz` |
 | **应用壳**（LinuxHub 2.0，另一个仓库） | 初始化、覆盖安装、会话启动、诊断通道、键盘/无障碍、桌面 UI | `Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0` |
 | **应用仓库**（独立） | Electron 系（VSCode / Claude Desktop / Chromium）离线包与"更多应用" | 不在本仓库 |
 
@@ -28,7 +28,7 @@
 | 6 | 路径缓存三层 + 挂载表按戳刷新 | 分阶段 | `lib.rs` 6565+、`mnt_stamp_stat()` | 位掩码 `NR_PERF_CACHE`：1=cwd、2=fd→路径、4=父目录；挂载表看 `statx` 的 mtime+size 戳，戳变才重读（次数节流只剩兜底与对照实验） |
 | 7 | `stat` 父目录快路 | 开（`NR_PERF_CACHE` bit 4） | `lib.rs` 6757/6908 | `lstat` 直接返回；`stat` 先做 `AT_SYMLINK_NOFOLLOW` 探测，非软链直接命中，最终段是软链才回退完整解析 |
 | 8 | GPU 环境注入 | 开 | `gpuenv.rs`、`plan.rs` | 按**节点**判 GPU 家族（Mali/Adreno/DRM/软件），注入 ICD/Zink/GLES；不按机型名硬编码 |
-| 9 | `/proc` 与合成文件 | 开 | `lib.rs` `virt_open()` 等 | `/proc/version`、`/proc/net/*`（`NR_NETIF`）、netlink（`NR_NL_OFF`）按需合成或拒绝 |
+| 9 | `/proc` 统一视图 | 开 | `procview.rs`、`lib.rs` | 合成文件（version/uptime/status/mounts/net/*/sysctl/inotify 等）与 `<pid>/{exe,cwd,root}` magic link 统一判定；`access`/`stat`/`open`/`readlink`/`realpath`/xattr 一致 |
 | 10 | `ld.so.cache` 重写 | 开 | `rootcache.rs` | 把 guest 的 `ld.so.cache` 交给 glibc，条目路径改写成宿主真实路径 |
 | 11 | fork/exec 语义 | 开 | `lib.rs` `fork`/`dofork` 钩子 | `NR_FORK_DOFORK=0` 可整层回退（归因开关） |
 | 12 | Chromium/Electron 兼容 | 开 | `execpolicy.rs` `chromium_like()` | 三条判定：名字表、同目录 `chrome-sandbox`、同目录 `chrome_100_percent.pak` 或 `resources/app.asar`；命中才注入 `--no-sandbox` / `--ozone-platform=wayland` / `--disable-gpu`，子进程按 `--type=` 幂等 |
@@ -42,6 +42,11 @@
   逐项写槽），所以是**进程内 interpose**，不是 ptrace/虚拟机。
 - 另有内核入口兜底：直接 `syscall(SYS_newfstatat/...)` 的程序也走同一套（`lib.rs` 9158 附近的
   raw syscall 分派表），这是 Chromium 那类不经过 libc 的程序的必需项。
+- **统一 `/proc` 视图（0.0.52）**：`procview.rs` 集中判定合成文件与 `/proc/<who>/{exe,cwd,root}`
+  magic link；`open` / `stat` / `statx` / `readlink` / `access` / `realpath` / `chdir` / xattr /
+  `statfs` / `pathconf` 全部接入。`<pid>/{exe,cwd,root}` 支持 `self` / `thread-self` / 数字 pid /
+  `task/<tid>`，非 guest 进程继续拒绝；`/proc/sys/fs/inotify/*` 三项补齐；`access()` 与 `open()`
+  对合成文件给出一致读写判定，`lgetxattr`/`llistxattr` 不再因 rootfs 无 `proc` 目录而报错。
 - **本进程 `/proc/<pid>/exe` 与 `/proc/self/exe` 同语义（0.0.51）**：`path-shim` 的
   `is_own_exe_link()` 识别 `self` / `thread-self` / `getpid()` 与 `task/<gettid()>` 形式，
   `readlinkat`、跟随式 `stat`/`statx`、`openat`、`access` 与 `execve` 统一读 `EXE_GUEST`
