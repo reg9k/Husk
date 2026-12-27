@@ -7,6 +7,31 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.53] - 2026-12-27
+
+这一版修复 QQ NT 3.2.x 在 Wayland 下的二次启动问题。根因在 `/opt/QQ/qq`
+走 Ozone Wayland 且本机没有 DRM render node 时，带 `login.enc` 的快捷登录窗口
+不会向合成器请求 `xdg_toplevel`，也不提交首帧，结果第二次启动只剩后台进程、
+没有窗口；账号数据本身没有损坏。
+
+### 修复
+
+- **QQ 单独改走 XWayland。** `path-shim` 的 Chromium/Electron exec 策略在
+  `guest_path == /opt/QQ/qq` 时注入 `--ozone-platform=x11`，其余 Chromium/Electron
+  应用继续使用 `--ozone-platform=wayland`。显式传入的 `--ozone-platform=` 仍然优先。
+  不删除登录态、不重置配置、快捷登录照常工作。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893），`login.enc` 存在时：
+  - Wayland：主进程/zygote/network/renderer 都在，`WAYLAND_DEBUG=1` 里没有
+    `get_xdg_surface` / `get_toplevel`，也没有 `wl_surface.attach/commit`。
+  - X11：同一份 `login.enc` 下正常出现 640×424 的 QQ 快捷登录窗口，可正常关闭。
+  - 移除 `login.enc`：Wayland 也能出窗，确认触发条件是快捷登录路径而非账号文件损坏。
+- 主机：`cargo fmt --all --check`、`cargo check -p path-shim --target aarch64-unknown-linux-gnu` 通过。
+- Ubuntu 24.04 loader：`12f225fd1f5106b9c7986eb7ab2204eaa230d30a4870add3f6e0b117f0d515d9`
+  （1,529,344 B）。
+
 ## [0.0.52] - 2026-12-27
 
 这一版把 `/proc` 的合成文件与 magic link 收进一个统一视图。此前
@@ -2387,4 +2412,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.49]: https://github.com/xishanp/Husk/releases/tag/v0.0.49
 [0.0.51]: https://github.com/xishanp/Husk/releases/tag/v0.0.51
 [0.0.52]: https://github.com/xishanp/Husk/releases/tag/v0.0.52
+[0.0.53]: https://github.com/xishanp/Husk/releases/tag/v0.0.53
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50

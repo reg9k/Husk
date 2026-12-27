@@ -35,6 +35,7 @@
 //! | 同目录存在 `chrome-sandbox` **且目标为 ELF** | `chromium_like()` 规则 1 | 补 `--no-sandbox` |
 //! | basename ∈ {chrome, chromium, electron, brave, msedge, …} | `chromium_like()` 规则 2 | 补 `--no-sandbox` |
 //! | guest 路径 == `/opt/firefox/firefox-bin[.real]` **且非子进程** | `ensure_args()` | 补 `-profile /opt/firefox/doro-profile` |
+//! | guest 路径 == `/opt/QQ/qq` | `chromium()` | 用 `--ozone-platform=x11`（QQ 快捷登录窗口在无 DRM render node 的 Wayland 下不映射） |
 //! | 其余（含 Claude Code 这类单文件 ELF、纯 CLI） | — | **不注入**，只记日志 |
 //!
 //! 日志：`<rootfs>/tmp/nr-execpolicy.log`，一行一条
@@ -111,6 +112,11 @@ const ENABLE_FEATURES_PREFIX: &[u8] = b"--enable-features=";
 const DISABLE_FEATURES_PREFIX: &[u8] = b"--disable-features=";
 const OZONE_PLATFORM_PREFIX: &[u8] = b"--ozone-platform=";
 const OZONE_WAYLAND: &[u8] = b"--ozone-platform=wayland";
+/// QQ NT 3.2.x 的 Electron 在无 DRM render node 的 Wayland 会话里，快捷登录窗口
+/// 不会创建 xdg_toplevel（首帧也不提交）；第二次启动只剩后台进程、没有窗口。
+/// XWayland 的 x11 ozone 后端能正常建窗，快捷登录数据与流程都不变。
+const QQ_BIN: &[u8] = b"/opt/QQ/qq";
+const OZONE_X11: &[u8] = b"--ozone-platform=x11";
 const USE_GL_PREFIX: &[u8] = b"--use-gl=";
 const DISABLE_GPU: &[u8] = b"--disable-gpu";
 
@@ -823,11 +829,21 @@ unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8]) -> ExecArgs {
         extra[extra_len] = PASSWORD_STORE_BASIC;
         extra_len += 1;
     }
-    // The only display backend on this device is Wayland. Electron's default
+    // The native display backend on this device is Wayland. Electron's default
     // Ozone choice tries X11/GLX first, where EGL initialization fails. Respect
     // an explicit --ozone-platform=..., otherwise choose Wayland.
+    //
+    // QQ's quick-login window is the exception: on this Wayland stack its
+    // Electron build never requests xdg_toplevel for the saved-login window, so
+    // the second launch leaves only background processes. XWayland draws it and
+    // keeps quick login intact.
+    let ozone = if guest_path == QQ_BIN {
+        OZONE_X11
+    } else {
+        OZONE_WAYLAND
+    };
     if argv_find_prefix(argv, n, OZONE_PLATFORM_PREFIX).is_none() {
-        extra[extra_len] = OZONE_WAYLAND;
+        extra[extra_len] = ozone;
         extra_len += 1;
     }
     // This Mesa/ANGLE combination has no usable Chromium EGL config. A plain
@@ -891,10 +907,16 @@ unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8]) -> ExecArgs {
     if out.ptrs.is_null() {
         exec_log(&[b"skip", b"chromium", b"alloc-failed", guest_path]);
     } else {
+        let ozone_log: &[u8] = if guest_path == QQ_BIN {
+            b"--ozone-platform=x11"
+        } else {
+            b"--ozone-platform=wayland"
+        };
         exec_log(&[
             b"inject",
             b"chromium",
-            b"--no-sandbox,--in-process-gpu,--password-store=basic,--ozone-platform=wayland,--disable-gpu",
+            ozone_log,
+            b"--no-sandbox,--in-process-gpu,--password-store=basic,--disable-gpu",
             guest_path,
         ]);
     }
