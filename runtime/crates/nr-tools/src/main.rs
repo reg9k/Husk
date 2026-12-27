@@ -15,6 +15,7 @@
 //! Why a scan and not an offset table: see the plan (docs/design/runtime.md).
 //! Every expectation below is an assertion; a different glibc must fail loudly.
 
+mod compat;
 mod libc_patch;
 mod libc_slots;
 mod provision;
@@ -101,6 +102,10 @@ fn die(msg: impl AsRef<str>) -> ! {
 impl Elf {
     fn open(path: &str) -> Elf {
         let data = fs::read(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
+        Elf::parse(data, path)
+    }
+
+    fn parse(data: Vec<u8>, path: &str) -> Elf {
         let d = &data;
         if d.len() < 64 || &d[..4] != b"\x7fELF" || d[4] != 2 || &d[18..20] != b"\xb7\x00" {
             die(format!("{path}: not an aarch64 ELF64"));
@@ -114,6 +119,14 @@ impl Elf {
         let e_shnum = u16le(d, 0x3C);
         if e_phentsize != 56 {
             die(format!("{path}: unexpected e_phentsize {e_phentsize}"));
+        }
+        if e_phnum > 0 {
+            let end = (e_phnum as u64)
+                .checked_mul(56)
+                .and_then(|n| e_phoff.checked_add(n));
+            if end.map_or(true, |end| end > d.len() as u64) {
+                die(format!("{path}: truncated program header table"));
+            }
         }
         let mut phdrs = Vec::with_capacity(e_phnum as usize);
         for i in 0..e_phnum as usize {
@@ -1524,11 +1537,12 @@ fn walk_elf_candidates(p: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
-        eprintln!("usage: nr-tools {{scan-syscalls|check-elf|embed|libc-interpose|libc-patch|provision|rootfs|rootfs-status}} ...");
+        eprintln!("usage: nr-tools {{scan-syscalls|check-elf|embed|libc-interpose|libc-patch|compat|provision|rootfs|rootfs-status}} ...");
         return ExitCode::from(2);
     };
     match cmd.as_str() {
         "scan-syscalls" => scan_main(&args[1..]),
+        "compat" => compat::main(&args[1..]),
         "check-elf" => {
             check_elf_main(&args[1..]);
             ExitCode::SUCCESS
