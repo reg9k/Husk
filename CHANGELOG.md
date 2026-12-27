@@ -7,6 +7,18 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [Unreleased]
+
+### 新增
+
+- **`nr-tools compat classify <elf> [--json]`**：主机侧 ELF 分类器，按 `PT_INTERP` / 自有可执行段路径类 `svc #0` 判定 `husk` 或 `proot` 后端，带 20 项单测与 JSON/text 输出；仅做分类，尚未接入自动选路。
+- **`tools/compat/run-proot.sh`**：proot compat 原型入口，沿用 LinuxHub 2.0 的启动参数，清掉 Husk loader 变量后从宿主侧手工调用；未在真机验证。
+
+### 文档
+
+- **新增可选 compat backend 设计文档**（[`docs/design/compat-backend.md`](docs/design/compat-backend.md)）：面向静态 ELF 与自有 raw `svc #0` 的 loader 不支持程序，定义“一条 tracee 只用一个运行时”的架构、分类规则（无 `PT_INTERP` / 自有可执行段路径类 `svc #0` / `NR_COMPAT=auto|husk|proot`）、防双翻译规则、约束、分阶段与决策点。当前仅有 proot 原型，seccomp-notify 为后续评估项；目标机 Samsung S22 Ultra SM-S908N（Android 16 / kernel 5.10 / 4 KiB）尚无真机验证。
+- **统一项目定位措辞**：README / README_EN / ROADMAP / ARCHITECTURE / GOALS / LIMITATIONS 明确“零 ptrace、不 proot”指默认快路径；兼容后端是显式实验性退路，不宣称通用覆盖。
+
 ## [0.0.53] - 2026-12-27
 
 这一版修复 QQ NT 3.2.x 在 Wayland 下的二次启动问题。根因在 `/opt/QQ/qq`

@@ -105,11 +105,17 @@ GOALS 为准，并改这份文件。
 1. ~~**两条 SoC 线路都改走 Wayland(WD) 呈现**~~ **已交付**：Anland 式 dmabuf 链（消费者在
    Android 侧拥有 buffer，合成器直接往里画，daemon 只搬 fd）在高通 Adreno 825 与天玑 Mali-G77
    两台参考机上都跑通，合成器在 HuskWD，X11 只作过渡。
-2. **静态二进制**：不加载我们的 loader；0.0.40 起只看得到有限的环境路径视图，不能获得完整路径隔离，需要链接层答案或显式白名单。
+2. **静态二进制 / raw `svc #0` 的可选 compat backend（实验性）**：静态 ELF 和直接发路径类
+   `svc #0` 的程序（如 Bun / OpenCode）默认仍绕过 loader。设计上增加可选的 compat backend：
+   宿主侧启动前分类，当前原型用 proot，后续评估 seccomp-notify；一条 tracee 只用一个运行时，
+   禁止叠加 Husk loader 与 proot。目标验证机 Samsung Galaxy S22 Ultra SM-S908N（Snapdragon 8 Gen 1 /
+   Android 16 / kernel 5.10 / 4 KiB）尚无实测。设计与分类规则见
+   [`docs/design/compat-backend.md`](docs/design/compat-backend.md)。
 3. **第二个发行版**：loader 是版本断言的，换树要重新验证，不是加分支。
 4. **编解码零拷贝**：H.264 走平台解码器已验证；HEVC / VP9 / AV1 与相机缓冲还在拷贝。
 
 ## 不做
 
-`root`、解 Bootloader、硬件虚拟化、`ptrace`、Termux 作为交付形态、跨机型适配，以及任何把
-软件渲染说成硬件加速的说法。
+`root`、解 Bootloader、硬件虚拟化、Termux 作为交付形态、跨机型适配，以及任何把
+软件渲染说成硬件加速的说法。默认快路径仍不使用 `ptrace`；只有上文实验性的 compat backend
+例外，且它不算 Husk 快路径覆盖。

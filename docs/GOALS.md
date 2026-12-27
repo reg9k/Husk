@@ -12,12 +12,18 @@ proot-distro** 放在一起跑完八维度基准，用实测差距说明「零 p
 
 ## 1 · 不变量
 
-- 不 root、不解 Bootloader、不开硬件虚拟化、零 ptrace；shim 只 interpose libc 符号。
+- 不 root、不解 Bootloader、不开硬件虚拟化；**默认启动 / 基准路径**零 ptrace，shim 只 interpose
+  libc 符号。对 loader 接不住的 ELF（静态、raw `svc #0`），允许**可选 compat backend**（先 proot，
+  后续评估 seccomp-notify）：它不属于默认快路径，不参与基准结论，一个进程只用一个运行时，
+  不叠加 Husk loader 与 proot。详见 `docs/design/compat-backend.md`。
+- compat backend 的目标验证机是 Samsung Galaxy S22 Ultra SM-S908N（韩国版，Snapdragon 8 Gen 1，
+  Android 16，kernel 5.10，4 KiB 页）；截至本条更新尚无真机验证结果。
 - 能 Rust 就 Rust；第三方代码不入库；绝不读写 `com.linuxhub.myth`。
 - 结论只认实测：FACT / INFERENCE / UNKNOWN 分开标注，未测不写 PASS，**实测数据全部照实记录**。
 - 每次正式改动提交并推送 GitHub。
-- 唯一目标机：RMX3357（MT6893 / Mali-G77 / Android 13 / kernel 4.19.191 / 4 KiB / arm64），
-  运行域 `untrusted_app`。单机结论不外推成平台结论。
+- 主基准目标机：RMX3357（MT6893 / Mali-G77 / Android 13 / kernel 4.19.191 / 4 KiB / arm64），
+  运行域 `untrusted_app`。单机结论不外推成平台结论；compat backend 的目标验证机见上条，
+  不参与主基准结论。
 
 ## 2 · 交付顺序
 

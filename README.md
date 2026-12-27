@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>无 root，也能接近原生效率 —— 让真实的 glibc Linux 用户态作为普通 Android 应用直接运行。</strong><br>
-  不是模拟器、不是虚拟机、不是 PRoot，也无 <code>ptrace</code> 跟踪；路径接管全部在进程内完成。<br>
+  不是模拟器、不是虚拟机；默认快路径不是 PRoot，也无 <code>ptrace</code> 跟踪，路径接管在进程内完成；loader 接不住的 ELF 可选实验性 compat backend。<br>
   <strong>内置会话级服务监督器</strong>：依赖编排、就绪 / 健康探针、自动重启与退避、日志轮转、优雅停机。<br>
   现役 <strong>GNOME 46 / Ubuntu 24.04</strong>，KDE Plasma 6 灰度测试；天玑 Mali GPU 深度适配全网覆盖最广，驱动覆盖 arch v6–v14，v9–v13 已实机验证。
 </p>
@@ -42,6 +42,7 @@
 - [安装与启动](#安装与启动)
 - [运行方式](#运行方式)
 - [工作原理](#工作原理)
+- [兼容后端（实验性）](#兼容后端实验性)
 - [从源码构建](#从源码构建)
 - [运行能力](#运行能力)
 - [硬件接口](#硬件接口)
@@ -73,8 +74,8 @@ Bootloader。16 KiB / 64 KiB 页只在 QEMU 上验证过，真机状态是 UNVER
 ## 概览
 
 Husk 让一棵真实的 Linux ARM64 用户态作为普通 Android 应用进程运行。glibc、包管理器、编译器、
-shell 和服务直接向 Android 内核发系统调用，不需要 root、虚拟机、namespace，也不逐条
-`ptrace` 拦截 syscall。
+shell 和服务直接向 Android 内核发系统调用，默认路径不需要 root、虚拟机、namespace，也不逐条
+`ptrace` 拦截 syscall；loader 接不住的 ELF 见[兼容后端（实验性）](#兼容后端实验性)。
 
 路径改写只发生在装载阶段：loader 把动态对象里的路径函数入口改到 Husk path-shim，shim 把
 guest 绝对路径转换成应用私有目录里的真实路径，然后调用真正的 libc/内核入口。程序开始执行后，
@@ -169,9 +170,28 @@ Android Linux 内核
 - `execve` 由 loader 自己解析，嵌套执行仍回到同一套装载流程。
 - libc 只补 Android/glibc 边界必需的两类改动；发行版二进制不为 Husk 重写。
 - 运行时不做 syscall 代理，不启动常驻翻译进程。
-- 静态 ELF、直接 raw syscall、以及没有经过 loader 的进程拿不到 path-shim 的路径接管。静态 ELF 只在 `execve` 那一步得到有限的环境路径转换（`HOME` / `XDG_*` / `TMPDIR` / `PWD` 换成 rootfs 真实路径），文件路径本身不改写。
+- 静态 ELF、直接 raw syscall、以及没有经过 loader 的进程拿不到 path-shim 的路径接管。静态 ELF 只在 `execve` 那一步得到有限的环境路径转换（`HOME` / `XDG_*` / `TMPDIR` / `PWD` 换成 rootfs 真实路径），文件路径本身不改写；需要时走下方[兼容后端（实验性）](#兼容后端实验性)。
 
 更完整的装载、GOT、路径解析与已知缺口见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
+## 兼容后端（实验性）
+
+Husk 的默认快路径不 `ptrace`、不启动翻译进程；但它接不住两类 ELF：没有 `PT_INTERP` 的静态
+ELF，以及在自有可执行段里直接发路径类 `svc #0` 的动态程序（例如 Bun / OpenCode；实际兼容性尚未在真机验证）。对这些
+程序提供一个**可选的 compat backend**，目前是 proot 原型，尚未在真机验证。
+
+- **一条 tracee 只用一个运行时。** 分类在宿主侧启动前完成；走 compat 时 tracee 使用
+  `PROOT_LOADER`，不加载 Husk 的 `libld.so`，禁止把两者叠在同一进程树上。
+- **分类规则。** 无 `PT_INTERP` → compat；动态 ELF 自有可执行段含路径类 `svc #0` → compat；
+  其余保持 Husk。手动覆盖接口计划为 `NR_COMPAT=auto|husk|proot` 和每应用开关（尚未接线）；
+  目前可手工调用 `nr-tools compat classify` 与 `tools/compat/run-proot.sh`。
+- **代价与边界。** proot 按 syscall 征税，参考机路径密集负载比 Husk 慢 3.7–6.8×（见
+  [性能基准](#性能基准)）；`ptrace` 可能被设备策略拒绝；`io_uring` 的异步路径操作无法
+  被拦截；`/dev/GPU`、DRM、V4L2 不做中介；不是沙箱。
+- **验证状态。** 目标机 Samsung Galaxy S22 Ultra SM-S908N（Snapdragon 8 Gen 1 / Android 16 /
+  kernel 5.10 / 4 KiB 页）尚无实测；在此之前只算实验性原型，默认路径不变。
+
+设计、分类细节、分阶段与决策点见 [`docs/design/compat-backend.md`](docs/design/compat-backend.md)。
 
 ## 从源码构建
 
@@ -213,6 +233,7 @@ evidence 为准。
 | GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；天玑 universal 新驱动默认，只有 kbase 权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`） |
 | 桌面会话 | 两芯片可用 | GNOME 46 + mutter 以 WD 后端跑在两条参考机上，合成器在 guest、输出直送 Surface 的 dmabuf。高通 Adreno 825（2362×1080）：动效在 GPU 上、应用秒开；天玑 Mali-G77（2400×1080）：首帧上屏、Xwayland 与鼠标点击、剪贴板、连续 30 分钟 60.69 fps（HuskWD evidence 378–380） |
 | 桌面呈现上屏 | 两芯片可用 | WD 链路零回读；权威 `arch >= 10` 的 Mali 使用宿主线性 AHB 环并保留设置页分辨率/帧率；旧 v9、高通与远程编码器保持原路径；X11 过渡路径仍受宿主 DRI3 限制（可查看[已知限制](#已知限制)） |
+| 静态 ELF / raw `svc #0` | 实验性 | 分类后可走 compat backend（proot 原型）；S22 Ultra SM-S908N 未真机验证，见[兼容后端](#兼容后端实验性) |
 | GPU 直连 | 可用 | 两条独立链，互不覆盖：高通 Adreno（KGSL）经 `/dev/kgsl-3d0` 走源码构建 Turnip + Zink；天玑 Mali（kbase）经 `/dev/mali0` 走 PanVK + Zink，universal 驱动覆盖 v6–v14，按权威 arch 分流 |
 
 ## 硬件接口
@@ -412,6 +433,10 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 
 - **不是安全沙箱。** 静态 ELF、raw syscall 和不经过 loader 的进程不受路径替换控制（静态 ELF 只有
   上面那条有限的环境路径转换）；不要把 Husk 用来隔离恶意代码。
+- **兼容后端是实验性退路。** 静态 ELF 与 raw `svc #0` 程序默认仍绕过路径层；可选 compat
+  backend（proot 原型）在 Samsung S22 Ultra SM-S908N 上未验证，有 `ptrace`、`io_uring`、
+  设备中介与 3.7–6.8× 路径性能代价，且不是沙箱。见
+  [`docs/design/compat-backend.md`](docs/design/compat-backend.md)。
 - **Chromium 系跑在 `--no-sandbox` + `--disable-gpu` 下。** 本机内核没有 userns，`--no-sandbox`
   是硬性要求（由 `execpolicy` 在 `execve` 注入）；GPU 走软件光栅保底，网页视频 / WebGL / DRM
   仍不正常。
@@ -466,6 +491,7 @@ musl，是另一套装载和符号问题；换 rootfs 必须重新验证。
 | 文档 | 内容 |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | loader、GOT、shim、exec 与已知缺口 |
+| [`docs/design/compat-backend.md`](docs/design/compat-backend.md) | 可选 compat backend：分类、边界、proot 原型与未验证项 |
 | [`docs/RUNNING.md`](docs/RUNNING.md) | 安装、升级、会话契约与排障 |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | PRoot 对比、完整表格、机制与代价 |
 | [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) | shell、工具链、系统服务和浏览器边界 |

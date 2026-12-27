@@ -114,14 +114,20 @@ open("/etc/os-release")
 
 | 仍存在的边界 | 原因 | 影响 |
 |---|---|---|
-| 手写 `svc #0` / 静态 ELF | 不经过 libc 的 PLT/GOT，也没有可改写的函数入口 | 直接发内核系统调用或整包静态链接的程序仍绕过路径层；libc 的 `syscall(2)` 入口本身已覆盖 |
+| 手写 `svc #0` / 静态 ELF | 不经过 libc 的 PLT/GOT，也没有可改写的函数入口 | 直接发内核系统调用或整包静态链接的程序仍绕过路径层；libc 的 `syscall(2)` 入口本身已覆盖。需要这类程序时可走可选的 compat backend，见 §7 |
 | `posix_spawn` 用 `fork` 而非 `vfork` | 实现选择 | 多一次页表拷贝 |
 | 16K 页内核 | 未实测 | loader 的静态同余检查通过，但 App `.so` 和整机运行仍有缺口；见 [design/page-size.md](design/page-size.md)，不能写成已支持 |
 
 ## 7. 明确不做
 
-不 ptrace、不 seccomp supervisor、不 FUSE、不 namespace、不虚拟机、不常驻翻译进程、
-不做图形/硬件的软件加速层。
+**默认快路径**保持零 ptrace、进程内完成：不 `ptrace`、不 seccomp supervisor、不 FUSE、
+不 namespace、不虚拟机、不常驻翻译进程、不做图形/硬件的软件加速层。
+
+唯一的例外是**可选的 compat backend**（实验性）：只对 loader 接不住的 ELF（静态链接、
+raw `svc #0`，例如 Bun / OpenCode）启用，由宿主侧在启动前分类；当前原型是 proot，
+seccomp-notify 只是后续评估项。一个 tracee 只用一个运行时，禁止把 Husk loader 与 proot
+叠加。这个退路不代表 Husk 获得了通用覆盖，也不计入默认快路径的性能结论。设计、分类规则、
+约束与未验证状态见 [design/compat-backend.md](design/compat-backend.md)。
 
 `runtime/crates/capability-probe` 里出现的 `ptrace`/`unshare`/`mount` 是**诊断探针**，
-只回答"这台机器允许什么"，运行时路径里一行都不参与。
+只回答"这台机器允许什么"，默认运行时路径里一行都不参与。

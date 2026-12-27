@@ -31,6 +31,16 @@ Husk 通过动态链接入口和 GOT 改写实现路径语义。以下代码不�
 因此 Husk 适合运行普通、可信的 Linux 用户态，不适合隔离恶意代码。需要强隔离时，应另建
 namespace、VM 或独立威胁模型。
 
+**可选的 compat backend 也不是沙箱。** 对 loader 接不住的 ELF（静态链接、raw `svc #0`，
+例如 Bun / OpenCode），实验性退路目前是 proot（`ptrace` 拦截 syscall），后续候选是
+seccomp-notify；它只改变“能不能跑起来”，不提供隔离，也不继承 Husk 的路径语义保证。
+已知边界：`ptrace` 可能被 SELinux / seccomp / yama 拒绝；`io_uring` 的异步路径操作
+绕过 syscall 边界；`/dev/GPU`、DRM、V4L2 不做中介，硬件加速与相机不保证可用；该后端
+在目标机 Samsung S22 Ultra SM-S908N（Android 16，kernel 5.10，4 KiB 页）上尚无真机
+验证。细节见 [`design/compat-backend.md`](design/compat-backend.md)。
+
+**另一个边界：** `io_uring` 与直接 `svc #0` 同样绕过 Husk 的路径层；前者目前没有兼容路径。
+
 **Chromium / Electron 系还有两条自己的限制**：本机内核没有 userns，`--no-sandbox` 是硬性要求
 （由 `execpolicy` 在 `execve` 注入，不靠壳脚本）；GPU 走软件光栅保底（`--disable-gpu`），
 所以网页视频、WebGL、DRM 内容仍不正常。它们的隔离靠容器边界，不靠 Chromium 沙箱。

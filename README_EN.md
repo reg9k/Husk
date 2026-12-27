@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Near-native speed without root — run a real glibc Linux userland directly as an ordinary Android app.</strong><br>
-  Not an emulator, VM, PRoot, or <code>ptrace</code> tracer; path handling stays entirely in-process.<br>
+  By default not an emulator, VM, PRoot, or <code>ptrace</code> tracer; the default fast path keeps path handling in-process. ELFs the loader cannot take over may opt into an experimental compat backend.<br>
   <strong>Built-in session service supervisor</strong>: dependency ordering, readiness / health probes, automatic restart with backoff, log rotation and graceful shutdown.<br>
   Shipping <strong>GNOME 46 / Ubuntu 24.04</strong>; KDE Plasma 6 is in canary testing. Broadest Dimensity Mali GPU support in the ecosystem: drivers cover arch v6–v14, with v9–v13 verified on real devices.
 </p>
@@ -38,8 +38,9 @@
 ## Overview
 
 Husk runs a real glibc Linux ARM64 userland as ordinary Android application processes. The guest libc is the distro's own build with an interposition table patched in at install time (105 of 111 entries on 2.39; the refusals are pinned in `tools/loader/libc-interpose.expected`).
-Programs issue syscalls directly to the Android kernel. There is no root requirement, namespace,
-virtual machine, or per-syscall `ptrace` interception.
+Programs issue syscalls directly to the Android kernel. On the default fast path there is no root
+requirement, namespace, virtual machine, or per-syscall `ptrace` interception; ELFs the loader
+cannot take over are covered by the [experimental compat backend](#compat-backend-experimental).
 
 Path rewriting happens at load time: the loader redirects path-related function entries to the
 Husk path-shim, which maps guest absolute paths into the application-private rootfs and then calls
@@ -95,6 +96,32 @@ make test-device
 NDK=<ndk>/bin make dist
 ```
 
+## Compat backend (experimental)
+
+The default fast path does not use `ptrace` or a syscall-translation daemon, but it cannot take over
+two classes of ELF: static binaries with no `PT_INTERP`, and dynamic binaries that issue path-bearing
+`svc #0` directly from their own executable segments (for example Bun / OpenCode; actual
+compatibility is not yet verified on a device). For those, an
+optional **compat backend** exists as a proot prototype; it has not been verified on a real device.
+
+- **One runtime per tracee.** Classification happens on the host side before launch. The compat
+  tracee uses `PROOT_LOADER`, never Husk's `libld.so`; stacking both in one process tree is
+  forbidden.
+- **Classification.** No `PT_INTERP` -> compat; dynamic ELF with path-bearing `svc #0` in its own
+  executable segment -> compat; everything else stays on Husk. Manual override is planned as
+  `NR_COMPAT=auto|husk|proot` and a per-app flag (not wired yet); for now use
+  `nr-tools compat classify` and `tools/compat/run-proot.sh` manually.
+- **Cost and limits.** proot taxes every syscall: path-heavy workloads are 3.7–6.8x slower than
+  Husk on reference devices (see [Performance / benchmarks](docs/BENCHMARKS.md)); `ptrace` may be
+  denied by device policy; `io_uring` asynchronous path operations are not intercepted;
+  `/dev/GPU`, DRM and V4L2 are not mediated; it is not a sandbox.
+- **Verification status.** No measurements yet on the target Samsung Galaxy S22 Ultra SM-S908N
+  (Snapdragon 8 Gen 1 / Android 16 / kernel 5.10 / 4 KiB pages). Until then it is an experimental
+  prototype and the default path is unchanged.
+
+See [`docs/design/compat-backend.md`](docs/design/compat-backend.md) for classification rules,
+constraints and rollout phases.
+
 ## Capabilities and limits
 
 - A working aarch64 glibc userland: bash, coreutils, Python, GCC, make, apt and dpkg.
@@ -113,7 +140,7 @@ NDK=<ndk>/bin make dist
 - The compositor (the WD backend) lives in the separate HuskWD repository; the host application
   launches the session and owns input injection and Surface presentation. The X11 path is a
   transition, not the target.
-- Static ELF binaries and direct raw syscalls are not path-rewritten; Husk is not a security sandbox.
+- Static ELF binaries and direct raw syscalls are not path-rewritten by Husk; Husk is not a security sandbox. Static ELF and raw-`svc` programs may use the optional, experimental compat backend (proot prototype, unverified on the S22 Ultra SM-S908N) with its own `ptrace`, `io_uring`, device-access and performance limits.
 
 The latest validated device results and known failures are in
 [`docs/RESULTS.md`](docs/RESULTS.md) and [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
